@@ -1,0 +1,55 @@
+net-mgmt/pmacct: fix build with libpcap 1.10.7 in base.
+
+libpcap 1.10.7 marks bpf_filter() deprecated, and pmacct builds with
+-Wall -Werror:
+plugin_hooks.c:807:9: error: 'bpf_filter' is deprecated: use pcap_offline_filter()
+Replace both calls with pcap_offline_filter(), which takes the same
+program, header and packet and runs the same filter.
+diff --git net-mgmt/pmacct/files/patch-src_plugin__hooks.c net-mgmt/pmacct/files/patch-src_plugin__hooks.c
+new file mode 100644
+index 000000000000..43c4a4c642bf
+--- /dev/null
++++ net-mgmt/pmacct/files/patch-src_plugin__hooks.c
+@@ -0,0 +1,11 @@
++--- src/plugin_hooks.c.orig
+++++ src/plugin_hooks.c
++@@ -804,7 +804,7 @@
++   if (*filter->num == 0) return TRUE;  /* no entries in the filter array: aggregate filtering disabled */
++ 
++   for (index = 0; index < *filter->num; index++) {
++-    if (bpf_filter(filter->table[index]->bf_insns, pkt, pkthdr->len, pkthdr->caplen)) return TRUE; 
+++    if (pcap_offline_filter(filter->table[index], pkthdr, pkt)) return TRUE; 
++   }
++ 
++   return FALSE;
+diff --git net-mgmt/pmacct/files/patch-src_pretag__handlers.c net-mgmt/pmacct/files/patch-src_pretag__handlers.c
+index 90006a90c5a6..46b337e8e80a 100644
+--- net-mgmt/pmacct/files/patch-src_pretag__handlers.c
++++ net-mgmt/pmacct/files/patch-src_pretag__handlers.c
+@@ -1,6 +1,15 @@
+---- src/pretag_handlers.c.orig	2022-12-31 19:17:17 UTC
++--- src/pretag_handlers.c.orig
+ +++ src/pretag_handlers.c
+-@@ -4231,6 +4231,7 @@ int PT_map_index_fdata_src_net_handler(struct id_table
++@@ -1854,7 +1854,7 @@
++ {
++   struct id_entry *entry = e;
++ 
++-  if (bpf_filter(entry->key.filter.bf_insns, pptrs->packet_ptr, pptrs->pkthdr->len, pptrs->pkthdr->caplen))
+++  if (pcap_offline_filter(&entry->key.filter, pptrs->pkthdr, pptrs->packet_ptr))
++     return FALSE; /* matched filter */
++   else return TRUE;
++ }
++@@ -4326,6 +4326,7 @@
+    else return TRUE;
+  
+    if (idx_netmask >= 0 && idx->netmask.hdlr_no == (idx_hdlr + 1)) {
+@@ -8,7 +17,7 @@
+      if (e->key.src_net.a.family == AF_INET) {
+        ret = cdada_list_get(idx->netmask.v4.list, idx_netmask, &netmask);
+      }
+-@@ -4301,6 +4302,7 @@ int PT_map_index_fdata_dst_net_handler(struct id_table
++@@ -4400,6 +4401,7 @@
+    else return TRUE;
+  
+    if (idx_netmask >= 0 && idx->netmask.hdlr_no == (idx_hdlr + 1)) {

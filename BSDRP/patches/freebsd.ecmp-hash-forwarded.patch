@@ -190,8 +190,8 @@ index 9bc9f7f75e0..8e97787e166 100644
  	sin->sin_addr = ip->ip_dst;
 +	fib4_hash_forwarded(m);
  	flowid = m->m_pkthdr.flowid;
- 	ro.ro_nh = fib4_lookup(M_GETFIB(m), ip->ip_dst, 0, NHR_REF, flowid);
- 	if (ro.ro_nh != NULL) {
+ 	/*
+ 	 * The nexthop is not referenced: nexthops are destroyed through
 diff --git sys/netinet6/in6_fib.c sys/netinet6/in6_fib.c
 index 594a9dc0a24..8521b823674 100644
 --- sys/netinet6/in6_fib.c
@@ -261,5 +261,5 @@ index 4b263e65a63..f51b0cea12f 100644
  	dst.sin6_scope_id = in6_get_unicast_scopeid(&ip6->ip6_dst, m->m_pkthdr.rcvif);
 +	fib6_hash_forwarded(m);
  again:
+ 	/* The network epoch keeps the nexthop valid until we return. */
  	nh = fib6_lookup(M_GETFIB(m), &dst.sin6_addr, dst.sin6_scope_id,
- 	    NHR_REF, m->m_pkthdr.flowid);
