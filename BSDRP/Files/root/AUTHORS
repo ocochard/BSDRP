@@ -20,12 +20,12 @@ The authors of BSDRP would like to thank the authors of these software for their
 * abseil, license:APACHE20, https://abseil.io/
 * arping, license:GPLv2, https://www.habets.pp.se/synscan/programs.php?prog=arping
 * bash, license:GPLv3+, https://www.gnu.org/software/bash/
-* bgpq4, license:BSD2CLAUSE, https://github.com/bgp/bgpq4
+* bgpq4, license:BSD-2-Clause, https://github.com/bgp/bgpq4
 * bird3, license:GPLv2, https://bird.nic.cz/
 * brotli, license:MIT, https://github.com/google/brotli
 * bsnmp-regex, license:BSD3CLAUSE, http://thewalter.net/stef/software/bsnmp-regex/
 * bsnmp-ucd, license:BSD2CLAUSE, https://github.com/trociny/bsnmp-ucd
-* c-ares, license:MIT, https://c-ares.haxx.se/
+* c-ares, license:MIT, https://c-ares.org/
 * cpu-microcode, license:NA, UNKNOWN
 * cpu-microcode-amd, license:EULA, UNKNOWN
 * cpu-microcode-intel, license:EULA, https://github.com/intel/Intel-Linux-Processor-Microcode-Data-Files
@@ -107,7 +107,7 @@ The authors of BSDRP would like to thank the authors of these software for their
 * openvpn-auth-radius, license:GPLv2, https://www.nongnu.org/radiusplugin/index.html
 * pciids, license:BSD3CLAUSE, GPLv2+, https://pci-ids.ucw.cz/
 * pcre2, license:BSD3CLAUSE, https://www.pcre.org/
-* perl5, license:ART10, GPLv1+, https://www.perl.org/
+* perl5, license:Artistic-dist, GPL-1.0-only, https://www.perl.org/
 * pimd, license:BSD3CLAUSE, https://github.com/ocochard/pimd
 * pimdd, license:MIT, http://antc.uoregon.edu/PIMDM/pimd-dense.html
 * pkcs11-helper, license:BSD3CLAUSE, GPLv2, https://github.com/OpenSC/pkcs11-helper
@@ -129,7 +129,7 @@ The authors of BSDRP would like to thank the authors of these software for their
 * strongswan, license:GPLv2, https://www.strongswan.org
 * sudo, license:sudo, https://www.sudo.ws/
 * tayga, license:GPLv2+, https://github.com/apalrd/tayga/
-* tinc, license:GPLv3, https://www.tinc-vpn.org/
+* tinc, license:GPLv3+, https://www.tinc-vpn.org/
 * tmux, license:ISCL, https://tmux.github.io/
 * vim, license:VIM, https://www.vim.org/
 * wireguard-tools, license:GPLv2, https://git.zx2c4.com/wireguard-tools/about/

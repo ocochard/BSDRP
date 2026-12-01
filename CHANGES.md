@@ -1,7 +1,7 @@
-# Release 2.4 (WIP)
+# Release 2.4 (2026/12/01)
 
 ## New features
-- Latest changes from FreeBSD main and ports at 2026/11/20
+- Latest changes from FreeBSD main and ports at 2026/12/01
 - Add a dhcp lab: DHCP relay and server, both with dnsmasq
 - pimssm lab: checked by tools/regression-test.sh: no RP nor BSR, an
   any-source join in the SSM range receives nothing, an IGMPv3
@@ -45,6 +45,10 @@
 - Kernel: ng_netflow sends a partly filled NetFlow export datagram every
   second instead of waiting for it to fill, so a quiet router no longer
   holds expired flows for minutes
+- Kernel: pf enforces the table-entries limit on entries in use, so
+  reloading a table larger than half the limit no longer fails with
+  ENOMEM, and a table can no longer grow past the limit (FreeBSD PR
+  290242)
 - Add an accounting lab: the router exports NetFlow v9 (ipfw and
   ng_netflow) and pmacct's nfacctd totals each customer's traffic, in
   and out, IPv4 and IPv6, checked against known transfers by
@@ -84,6 +88,9 @@
 - equilibrium: confirm the converged value with a second probe
 
 ## Fixes
+- full lab: R2 retries its IPsec tunnel to R4 when traffic enters
+  ipsec0; a first attempt that reached R4 before its strongSwan
+  configuration was loaded left the tunnel down for good
 - Raise kern.ipc.maxsockbuf to 32 MiB: FRR daemons got 8 MiB socket
   buffers instead of the 16 MiB requested and logged it on every start
 - system: fix a typo preventing system rollback
@@ -175,6 +182,9 @@
   panic on vnet destroy)
 - fib_algo: respect immediate_sync in fd_ref_nhop
 - fib_algo: fix a nexthop reference leak on FLM_BATCH
+- Nexthop groups sorted by metric, and correctly sized with mixed metrics
+- ip_forward, ip6_forward: no more nexthop reference per forwarded packet
+  (RT_NH_NOREF)
 
 ### pf
 - First-match-wins for nat rules, even in anchors
@@ -194,6 +204,9 @@
   as input discards
 - pfsync: do not apply a stale destination peer from a state update
 - Stricter anchor name validation
+- Ioctl hardening: ethernet rule locking, double free and leak fixes on
+  error paths, no ioctl before full initialisation; DIOCCHANGEADDR removed
+- pfsync: account for second tickover in bulk updates
 
 ### Drivers
 - bnxt: kTLS TX offload, RX timestamping, HW and host TX completion
@@ -218,6 +231,11 @@
 - iflib: prefer simple_tx over mp_ring, a single tx DMA map, rate
   limited deferred tx ring drain
 - netmap: handle TX buffers larger than MCLBYTES
+- bnxt: fix an out-of-bounds write in bnxt_copy_maddr(), do not fail init
+  when out of VLAN L2 filters
+- ixl, iavf: start the head write-back completion index at the head
+- mlx5en: only pass TCP packets to software LRO
+- iflib: legacy interrupt and detach fixes
 
 ### Misc
 - ip_encap: optionally rehash decapsulated tunnel packets on their inner
@@ -253,35 +271,168 @@
   fanout (no more reordering within a flow)
 - ipfw: fix an off-by-one in the IP_FW_XADD rule count check
 - dummynet: validate object lengths in do_config()
+- nd6: Optimistic DAD (RFC 4429); addresses stay tentative when DAD cannot
+  run, SLAAC addresses no longer usable on an ifdisabled interface
+- ipfw: module unload ordering fixes (ipfw_nat, nat64, nptv6), value
+  index allocation fix on shared value storage resize
+- dummynet: sysctls are now per-vnet
+- netipsec: process nested IPsec headers on IPv6 input, bundle handling
+  fixes, no double unlock in ipsec6_common_input_cb()
+- if_vxlan, if_geneve: fix a nexthop reference imbalance on output
+- inpcb: the ephemeral port range is inclusive, a reversed range is
+  rejected
 
 ## Upgraded packages
-* bird3: 3.3.2_1 -> 3.4.0_1
-* brotli: 1.2.0,1 -> 1.2.1_1,1
+* bgpq4: 1.16 -> 1.17
+* bird3: 3.3.2_1 -> 3.4.1
+* brotli: 1.2.0,1 -> 1.2.1_2,1
 * c-ares: 1.34.8 -> 1.34.9
-* cpu-microcode-intel: 20260812 -> 20260925
-* curl: 8.22.0 -> 8.23.0
-* expat: 2.8.4 -> 2.10.0
-* iperf: 2.2.1 -> 2.2.2
-* iperf3: 3.21 -> 3.22.1
-* liblz4: 1.10.0_2,1 -> 1.11.1,1
+* cpu-microcode-intel: 20260812 -> 20261110_1
+* curl: 8.22.0 -> 8.23.0_1
+* expat: 2.8.4 -> 2.11.0_1
+* iperf: 2.2.1 -> 2.2.2_1
+* iperf3: 3.21 -> 3.22.1_1
+* libffi: 3.8.0 -> 3.8.2
+* liblz4: 1.10.0_2,1 -> 1.11.1_1,1
 * libucl: 0.9.4 -> 0.10.0
-* monit: 6.0.0 -> 6.1.0
+* monit: 6.0.0 -> 6.1.0_1
 * mstflint: 4.37.0.1 -> 4.38.0.1
 * nrpe: 4.1.3 -> 4.2.0
-* open-vm-kmod: 13.1.0.1600026,2 -> 13.1.0.1600031,2
-* openvpn: 2.7.7 -> 2.7.9
+* open-vm-kmod: 13.1.0.1600026,2 -> 13.1.0.1600032_1,2
+* openvpn: 2.7.7 -> 2.7.9_1
 * pciids: 20260912 -> 20261115
-* pcre2: 10.48 -> 10.49
+* pcre2: 10.48 -> 10.49_1
 * pimd: 3.1.0 -> 3.4.0
-* pkg: 2.8.4 -> 2.9.3
+* pkg: 2.8.4 -> 2.9.4
 * pkt-gen: g2025.10.08 -> g2026.08.08
-* protobuf-c: 1.5.1_4 -> 1.5.2
-* python312: 3.12.14 -> 3.12.16
-* readline: 8.3.3 -> 8.3.6
-* realtek-re-kmod: 1102.01.1600026_1 -> 1102.01.1600031_3
+* protobuf-c: 1.5.1_4 -> 1.5.2_1
+* python312: 3.12.14 -> 3.12.16_1
+* readline: 8.3.3 -> 8.3.6_1
+* realtek-re-kmod: 1102.01.1600026_1 -> 1102.01.1600032_3
 * simdjson: 4.6.11_1 -> 5.1.1
-* tmux: 3.7c -> 3.8
-* vim, xxd: 9.2.0738 -> 9.2.1302
+* tmux: 3.7c -> 3.8_1
+* vim, xxd: 9.2.0738 -> 9.2.1302_1
+
+## Packages list
+
+* abseil 20250127.1_3: Abseil Common Libraries (C++)
+* arping 2.25: ARP level "ping" utility
+* bash 5.3.20_1: GNU Project's Bourne Again SHell
+* bgpq4 1.17: Lightweight prefix-list generator for various routers v4
+* bird3 3.4.1: Dynamic multithreaded IP routing daemon
+* brotli 1.2.1_2,1: Generic-purpose lossless compression algorithm
+* bsnmp-regex 0.6_4: bsnmpd module allowing creation of counters from log files
+* bsnmp-ucd 0.4.5_1: bsnmpd module that implements parts of UCD-SNMP-MIB
+* c-ares 1.34.9: C library for asynchronous DNS requests
+* cpu-microcode 1.0_1: Meta-package for CPU microcode updates
+* cpu-microcode-amd 20251202: AMD CPU microcode updates
+* cpu-microcode-intel 20261110_1: Intel CPU microcode updates
+* cpu-microcode-rc 1.0_2: RC script for CPU microcode updates
+* curl 8.23.0_1: Command line tool and library for transferring data with URLs
+* dhcp6 20080615.2_4: KAME DHCP6 client, server, and relay
+* dhcprelya 6.1_1: Lightweight DHCP relay agent (Yandex edition)
+* dmidecode 3.7: Tool for dumping DMI (SMBIOS) contents in human-readable format
+* dnsmasq 2.93_1,1: Lightweight DNS forwarder, DHCP, and TFTP server
+* dtrace-toolkit 1.0_11: Collection of useful scripts for DTrace
+* easy-rsa 3.2.6,1: Small RSA key management package based on openssl
+* expat 2.11.0_1: XML 1.0 parser written in C
+* flashrom 1.6.0_1: Utility for reading, writing, verifying, and erasing flash ROM chips
+* frr10 10.7.1_3: IP routing protocol suite
+* frr10-pythontools 10.7.1_3: Provide configuration reload functionality for FRR
+* fswatch-mon 1.20.1: Cross-platform file change monitor
+* fusefs-libs 2.9.9_3: FUSE allows filesystem implementation in userspace
+* gettext-runtime 1.0_2: GNU gettext runtime libraries and programs
+* glib 2.88.3_1,2: Some useful routines of C programming (current stable version)
+* gmp 6.3.0_1: Free library for arbitrary precision arithmetic
+* graphpath 1.2: Generates an ASCII network diagram from the route table
+* indexinfo 0.3.1_1: Utility to regenerate the GNU info page index
+* intel-epct 1.39.56.9: Intel(R) Ethernet Port Configuration Tool
+* intel-nvmupdate-i210 2.00: NVM Update Utility for Intel(R) Ethernet I210 Series
+* intel-nvmupdate-i225-i226 20260904: NVM update utility for Intel I225 and I226 Ethernet controllers
+* intel-nvmupdate-x550 3.70: NVM Update Utility for Intel(R) Ethernet X550 Series
+* intel-pcm 202405_9: Process Count Monitor (PCM) for Intel processors
+* iperf 2.2.2_1: Tool to measure maximum TCP and UDP bandwidth
+* iperf3 3.22.1_1: Improved tool to measure TCP and UDP bandwidth
+* ipmitool 1.8.19_4: CLI to manage IPMI systems
+* isc-dhcp44-server 4.4.3P1_3: ISC Dynamic Host Configuration Protocol server
+* ixl_unlock 1: Disable SFP Module Qualification on Intel XL710 network cards
+* json-c 0.19_2: JSON (JavaScript Object Notation) implementation in C
+* jsoncpp 1.9.8_1: JSON reader and writer library for C++
+* ksh 1.0.10: ksh93u+m is the renewed development of ksh93 based on AT&T ksh93u+m (stable)
+* libcdada 0.6.4: Basic data structures in C as libstdc++ wrapper
+* libdnet 1.13_5: Simple interface to low level networking routines
+* libedit 3.1.20260512_1,1: Command line editor library
+* libev 4.33_1,1: Full-featured and high-performance event loop library
+* libevent 2.1.13_1: API for executing callback functions on events or timeouts
+* libffi 3.8.2: Foreign Function Interface
+* libgcrypt 1.12.4_1: General purpose cryptographic library based on the code from GnuPG
+* libgpg-error 1.61_1: Common error values for all GnuPG components
+* libiconv 1.18_1: Character set conversion library
+* libidn2 2.3.8: Implementation of IDNA2008 internationalized domain names
+* liblz4 1.11.1_1,1: LZ4 compression library, lossless and very fast
+* libnet 1.3_1,1: C library for creating IP packets
+* libpci 3.15.0: PCI configuration space I/O made easy
+* libpfctl 0.17: Library for interaction with pf(4)
+* libsodium 1.0.22: Library to build higher-level cryptographic tools
+* libssh 0.12.2_1: Library implementing the SSH2 protocol
+* libucl 0.10.0: Universal configuration library parser
+* libunistring 1.4.2_1: Unicode string library
+* libunwind 20250904_1: Generic stack unwinding library
+* libxml2 2.15.4_1: XML parser library for GNOME
+* libyang3 3.13.6: YANG data modeling language library, version 3
+* lldpd-tiny 1.0.21_1: Link-Layer Discovery Protocol (LLDP 802.1ab) daemon
+* lua53 5.3.6_2: Powerful, efficient, lightweight, embeddable scripting language
+* lua54 5.4.8_1: Powerful, efficient, lightweight, embeddable scripting language
+* lzo2 2.10_3: Portable speedy, lossless data compression library
+* mlvpn 2.3.5_1: Multi-link VPN
+* monit 6.1.0_1: Unix system management and proactive monitoring
+* mpd5 5.9_20: Multi-link PPP daemon based on netgraph(4)
+* mpdecimal 4.0.1: C/C++ arbitrary precision decimal floating point libraries
+* mrouted 3.9.8_3: Multicast routing daemon providing DVMRP for IPv4
+* mstflint 4.38.0.1: Firmware Burning and Diagnostics Tools for Mellanox devices
+* mtr-nox11 0.96: Traceroute and ping in a single network diagnostic tool
+* nagios-plugins 2.4.4_2,1: Plugins for Nagios
+* nc 1.0.1_2: Network aware cat
+* netmap-fwd 0.2: IPv4 router over netmap for FreeBSD
+* netperf 2.7.1.p20210121_2: Network performance benchmarking package
+* nettle 3.10.2_1: Low-level cryptographic library
+* nrpe 4.2.0: Nagios Remote Plugin Executor
+* nstat g20250705,1: Replacement for bw/netstat/vmstat/pcm-memory.x
+* ntraceroute 6.4.2_3: Ubiquitous network routing analysis tool
+* open-vm-kmod 13.1.0.1600032_1,2: Open VMware kernel modules for FreeBSD VMware guests
+* open-vm-tools-nox11 13.1.0_3,2: Open VMware tools for FreeBSD VMware guests (without X11)
+* openvpn 2.7.9_1: Secure IP/Ethernet tunnel daemon
+* openvpn-auth-radius 2.1_4: RADIUS authentication plugin for OpenVPN
+* pciids 20261115: Database of all known IDs used in PCI devices
+* pcre2 10.49_1: Perl Compatible Regular Expressions library, version 2
+* perl5 5.42.3_1: Practical Extraction and Report Language
+* pimd 3.4.0: Lightweight stand-alone PIM-SM/SSM multicast routing daemon
+* pimdd 0.2.1.0_3: UO Dense Protocol-Independent Multicast (PIM-DM) daemon for IPv4
+* pkcs11-helper 1.31.0: Helper library for multiple PKCS#11 providers
+* pkg 2.9.4: Package manager
+* pkt-gen g2026.08.08: Packet sink/source and bandwidth/delay emulator using the netmap API
+* pmacct 1.7.9: Accounting and aggregation tool for IPv4 and IPv6 traffic
+* protobuf 29.6_2,1: Data interchange format library
+* protobuf-c 1.5.2_1: Code generator and libraries to use Protocol Buffers from pure C
+* py312-exabgp4 4.2.22_1: BGP engine and route injector
+* py312-mrtparse 2.2.0: MRT format data parser
+* py312-packaging 26.3: Core utilities for Python packages
+* py312-setuptools 63.1.0_4: Python packages installer
+* python312 3.12.16_1: Interpreted object-oriented programming language
+* quagga-bgp-netgen 0.2: Generates Quagga/FRR bgp configuration file with lot's of routes
+* readline 8.3.6_1: Library for editing command lines as they are typed
+* realtek-re-kmod 1102.01.1600032_3: Kernel driver for Realtek PCIe Ethernet Controllers
+* rtrlib 0.8.0_1: Open-source C implementation of the RPKI/Router Protocol client
+* simdjson 5.1.1: Parsing gigabytes of JSON per second
+* strongswan 6.1.0_1: Open Source IKEv2 IPsec-based VPN solution
+* sudo 1.9.17p2_5: Allow others to run commands as root
+* tayga 0.9.6: Userland stateless NAT64 daemon
+* tinc 1.0.37_1: Virtual Private Network (VPN) daemon
+* tmux 3.8_1: Terminal Multiplexer
+* vim 9.2.1302_1: Improved version of the vi editor (console flavor)
+* wireguard-tools 1.0.20260223_3: Fast, modern and secure VPN Tunnel
+* xxd 9.2.1302_1: Hexdump and reverse hexdump utility from vim distribution
+* zstd 1.5.7_3: Fast real-time compression algorithm
 
 # Release 2.3 (2026/09/20)
 
