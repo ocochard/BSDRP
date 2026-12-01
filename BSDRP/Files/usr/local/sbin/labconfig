@@ -150,6 +150,9 @@ sysrc kld_list+=" ipsec" \
 	strongswan_enable=YES \
 	strongswan_interface=vici > /dev/null
 # R2 initiates; close_action restarts the tunnel if R4 tears it down.
+# trap|start: if the first attempt fails (R4 not yet configured answers
+# NO_PROPOSAL_CHOSEN, which strongSwan never retries), traffic entering
+# ipsec0 (reqid 100) triggers a new one.
 cat > /usr/local/etc/swanctl/swanctl.conf <<EOF
 connections {
 	r2r4 {
@@ -174,7 +177,7 @@ connections {
 				local_ts = 0.0.0.0/0, ::/0
 				remote_ts = 0.0.0.0/0, ::/0
 				esp_proposals = aes256gcm16
-				start_action = start
+				start_action = trap|start
 				dpd_action = restart
 				close_action = start
 			}
