@@ -45,8 +45,16 @@ usage () {
 upload(){
   local ver=$1
   local arch=$2
-	${DRY} scp CHANGES.md cochard,bsdrp@frs.sourceforge.net:/home/frs/project/b/bs/bsdrp/BSD_Router_Project/${ver}
-			${DRY} scp ${file_list} cochard,bsdrp@frs.sourceforge.net:/home/frs/project/b/bs/bsdrp/BSD_Router_Project/${ver}/${arch}
+	local dest=cochard,bsdrp@frs.sourceforge.net
+	local dir=/home/frs/project/b/bs/bsdrp/BSD_Router_Project/${ver}
+	# Create the release directories first: scp to a missing directory
+	# creates a file with its name instead. A leading "-" makes sftp ignore
+	# the error when the directory already exists.
+	printf -- '-mkdir %s\n-mkdir %s\n' "${dir}" "${dir}/${arch}" \
+		| ${DRY} sftp -q -b - ${dest}
+	# The trailing slashes make scp fail rather than create a file.
+	${DRY} scp CHANGES.md ${dest}:${dir}/
+	${DRY} scp ${file_list} ${dest}:${dir}/${arch}/
 	exit 0
 }
 
