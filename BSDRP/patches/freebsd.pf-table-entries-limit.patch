@@ -1,0 +1,171 @@
+pf: Enforce the table-entries limit on entries in use
+
+The table-entries limit was a UMA limit, which also counts the free
+items held in per-CPU and per-domain caches.  A reload holds the table
+and its new copy, so with a table near half the limit the entries freed
+by the previous reload, cached on other CPUs, left no room for the new
+copy and pfctl failed with ENOMEM.  Cache hits also skip the UMA check,
+so a table could grow past the limit.
+
+Count live entries in pf instead, as OpenBSD does with its pool hard
+limit.
+
+PR:		290242
+MFC after:	2 weeks
+Source: https://ron-dev.freebsd.org/FreeBSD/src/pulls/135
+
+diff --git sys/netpfil/pf/pf_ioctl.c sys/netpfil/pf/pf_ioctl.c
+index d0b26e560d1..2b8c5079e85 100644
+--- sys/netpfil/pf/pf_ioctl.c
++++ sys/netpfil/pf/pf_ioctl.c
+@@ -3486,8 +3486,10 @@ pf_ioctl_set_limit(int index, unsigned int limit, unsigned int *old_limit)
+ 		PF_RULES_WUNLOCK();
+ 		return (EINVAL);
+ 	}
+-	uma_zone_set_max(V_pf_limits[index].zone,
+-	    limit == 0 ? INT_MAX : limit);
++	/* pfr_create_kentry() enforces the table entries limit. */
++	if (index != PF_LIMIT_TABLE_ENTRIES)
++		uma_zone_set_max(V_pf_limits[index].zone,
++		    limit == 0 ? INT_MAX : limit);
+ 	if (old_limit != NULL)
+ 		*old_limit = V_pf_limits[index].limit;
+ 	V_pf_limits[index].limit = limit;
+diff --git sys/netpfil/pf/pf_table.c sys/netpfil/pf/pf_table.c
+index 84df199ecb6..b67e8ee257d 100644
+--- sys/netpfil/pf/pf_table.c
++++ sys/netpfil/pf/pf_table.c
+@@ -116,6 +116,8 @@ VNET_DEFINE_STATIC(uma_zone_t, pfr_kentry_z);
+ #define	V_pfr_kentry_z		VNET(pfr_kentry_z)
+ VNET_DEFINE_STATIC(uma_zone_t, pfr_kentry_counter_z);
+ #define	V_pfr_kentry_counter_z	VNET(pfr_kentry_counter_z)
++VNET_DEFINE_STATIC(u_int, pfr_kentry_cnt);
++#define	V_pfr_kentry_cnt	VNET(pfr_kentry_cnt)
+ 
+ static struct pf_addr	 pfr_ffaddr = {
+ 	.addr32 = { 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff }
+@@ -196,7 +198,6 @@ pfr_initialize(void)
+ 	V_pfr_kentry_z = uma_zcreate("pf table entries",
+ 	    sizeof(struct pfr_kentry), NULL, NULL, NULL, NULL, UMA_ALIGN_PTR,
+ 	    0);
+-	uma_zone_set_max(V_pfr_kentry_z, PFR_KENTRY_HIWAT);
+ 	V_pf_limits[PF_LIMIT_TABLE_ENTRIES].zone = V_pfr_kentry_z;
+ 	V_pf_limits[PF_LIMIT_TABLE_ENTRIES].limit = PFR_KENTRY_HIWAT;
+ }
+@@ -795,10 +796,21 @@ pfr_create_kentry(struct pfr_addr *ad, bool counters)
+ {
+ 	struct pfr_kentry	*ke;
+ 	counter_u64_t		 c;
++	u_int			 limit;
+ 
++	PF_RULES_WASSERT();
++
++	/*
++	 * Count the entries in use: a UMA limit also counts the free items in
++	 * UMA caches, so a table reload could fail well below the limit.
++	 */
++	limit = V_pf_limits[PF_LIMIT_TABLE_ENTRIES].limit;
++	if (limit != 0 && V_pfr_kentry_cnt >= limit)
++		return (NULL);
+ 	ke = uma_zalloc(V_pfr_kentry_z, M_NOWAIT | M_ZERO);
+ 	if (ke == NULL)
+ 		return (NULL);
++	V_pfr_kentry_cnt++;
+ 
+ 	switch (ad->pfra_af) {
+ 	case AF_INET:
+@@ -841,9 +853,12 @@ pfr_destroy_kentry(struct pfr_kentry *ke)
+ {
+ 	counter_u64_t c;
+ 
++	PF_RULES_WASSERT();
++
+ 	if ((c = ke->pfrke_counters.pfrkc_counters) != NULL)
+ 		uma_zfree_pcpu(V_pfr_kentry_counter_z, c);
+ 	uma_zfree(V_pfr_kentry_z, ke);
++	V_pfr_kentry_cnt--;
+ }
+ 
+ static void
+diff --git tests/sys/netpfil/pf/table.sh tests/sys/netpfil/pf/table.sh
+index aa1620627ae..72c2100a9ed 100644
+--- tests/sys/netpfil/pf/table.sh
++++ tests/sys/netpfil/pf/table.sh
+@@ -1049,6 +1049,69 @@ define_large_cleanup()
+ 	pft_cleanup
+ }
+ 
++atf_test_case "reload_limit" "cleanup"
++reload_limit_head()
++{
++	atf_set descr 'Reload a table of half the table-entries limit'
++	atf_set require.user root
++}
++
++reload_limit_body()
++{
++	pft_init
++	pwd=$(pwd)
++
++	vnet_mkjail alcatraz
++
++	for i in `seq 1 20`; do
++		for j in `seq 1 250`; do
++			echo "192.${i}.0.${j}" >> ${pwd}/foo.lst
++		done
++	done
++	n=$(wc -l < ${pwd}/foo.lst | awk '{ print $1; }')
++	echo "table <foo> persist file \"${pwd}/foo.lst\"" > ${pwd}/pf.conf
++
++	# A reload holds the table in use and its new copy, so a limit of
++	# twice the table suffices, whichever CPU runs each reload.
++	echo "set limit table-entries $((2 * n))" | \
++	    jexec alcatraz pfctl -O -f -
++	cpus=$(cpuset -g -p $$ | head -n 1 | sed 's/.*: //; s/,//g')
++	first=$(echo ${cpus} | awk '{ print $1 }')
++	last=$(echo ${cpus} | awk '{ print $NF }')
++	cpu=${first}
++	for pass in `seq 1 10`; do
++		atf_check -s exit:0 \
++		    jexec alcatraz cpuset -l ${cpu} pfctl -f ${pwd}/pf.conf
++		if [ ${cpu} -eq ${first} ]; then
++			cpu=${last}
++		else
++			cpu=${first}
++		fi
++	done
++	actual=$(jexec alcatraz pfctl -t foo -T show | wc -l | \
++	    awk '{ print $1; }')
++	if [ ${actual} -ne ${n} ]; then
++		atf_fail "${actual} of ${n} addresses"
++	fi
++
++	echo "set limit table-entries $((2 * n - 1))" | \
++	    jexec alcatraz pfctl -O -f -
++	atf_check -s exit:1 -e match:"Cannot allocate memory" \
++	    jexec alcatraz pfctl -f ${pwd}/pf.conf
++
++	# The limit holds for a first load too.
++	jexec alcatraz pfctl -F Tables
++	echo "set limit table-entries $((n - 1))" | \
++	    jexec alcatraz pfctl -O -f -
++	atf_check -s exit:1 -e match:"Cannot allocate memory" \
++	    jexec alcatraz pfctl -f ${pwd}/pf.conf
++}
++
++reload_limit_cleanup()
++{
++	pft_cleanup
++}
++
+ atf_test_case "test" "cleanup"
+ test_head()
+ {
+@@ -1197,6 +1260,7 @@ atf_init_test_cases()
+ 	atf_add_test_case "replace_create"
+ 	atf_add_test_case "load"
+ 	atf_add_test_case "define_large"
++	atf_add_test_case "reload_limit"
+ 	atf_add_test_case "test"
+ 	atf_add_test_case "test_verbose"
+ 	atf_add_test_case "show_no_counters"
