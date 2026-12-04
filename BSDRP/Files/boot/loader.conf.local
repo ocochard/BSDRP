@@ -68,6 +68,11 @@ hw.ix.allow_unsupported_sfp="1"
 hw.ixl.flow_control="0"
 hw.ix.flow_control="0"
 
+# iflib (igb, em, ix, ixl...): use the mp_ring transmit path instead of the
+# simple_tx default of FreeBSD 16 (main 29fcb855668), which ignores
+# tx_abdicate and cost about 30% of forwarding throughput on a PC Engines APU2
+net.iflib.prefer_mpring="1"
+
 ### Chelsio NIC tuning ###
 
 # No pause

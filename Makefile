@@ -164,6 +164,13 @@ kernel = ${OBJ_DIR}/FreeBSD/sys/${src_arch}/conf/${src_arch}
 # prerequisite on arches that don't have one.
 pkglist_src = ${SRC_DIR}/poudriere.etc/poudriere.d/BSDRP-pkglist.common
 srcconf_src = ${SRC_DIR}/poudriere.etc/poudriere.d/BSDRPj-src.conf.common
+# Optional kernel function order (see the makeoptions in BSDRP/kernels/amd64),
+# installed next to the kernel configuration file
+kernel_order_src = ${SRC_DIR}/BSDRP/kernels/${src_arch}.function-order
+kernel_src = ${SRC_DIR}/BSDRP/kernels/${src_arch}
+.if exists(${kernel_order_src})
+kernel_src += ${kernel_order_src}
+.endif
 .if exists(${SRC_DIR}/poudriere.etc/poudriere.d/BSDRP-pkglist.${src_arch})
 pkglist_src += ${SRC_DIR}/poudriere.etc/poudriere.d/BSDRP-pkglist.${src_arch}
 .endif
@@ -350,9 +357,12 @@ ${OBJ_DIR}/add-src-ports: ${OBJ_DIR}/update-src-ports ${ports_shar}
 .endif
 	@touch ${.TARGET}
 
-${kernel}: ${SRC_DIR}/BSDRP/kernels/${src_arch}
+${kernel}: ${kernel_src}
 	@echo "Install kernel for arch ${MACHINE_ARCH} (${src_arch})"
 	@cp ${SRC_DIR}/BSDRP/kernels/${src_arch} ${OBJ_DIR}/FreeBSD/sys/${src_arch}/conf/
+.if exists(${kernel_order_src})
+	@cp ${kernel_order_src} ${OBJ_DIR}/FreeBSD/sys/${src_arch}/conf/function-order.txt
+.endif
 
 ${OBJ_DIR}/build-builder-jail: ${OBJ_DIR}/patch-sources ${srcconf_src}
 	@echo "Build the builder jail and kernel..."

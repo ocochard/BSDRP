@@ -22,6 +22,16 @@ ident		BSDRP-AMD64
 
 makeoptions	DEBUG=-g		# Build kernel with gdb(1) debug symbols
 makeoptions	WITH_CTF=1		# Run ctfconvert(1) for DTrace support
+# Place the functions of the packet forwarding path first, packed together,
+# to reduce L1 instruction cache misses: -ffunction-sections gives each
+# function its own section, and lld places the functions listed in
+# amd64.function-order (installed as function-order.txt next to this file)
+# first, in that order. Generated code is unchanged, only addresses move.
+# Up to +34% firewall throughput measured on BSDRP 2.4, see
+# https://bsdrp.net/documentation/technical-docs/kernel-function-ordering/
+# The list is tied to the source version: renamed functions silently drop out.
+makeoptions	CONF_CFLAGS=-ffunction-sections
+makeoptions	LDFLAGS=--symbol-ordering-file=${S}/amd64/conf/function-order.txt
 
 options 	SCHED_ULE		# ULE scheduler
 options 	SCHED_4BSD		# Original 4.xBSD scheduler
