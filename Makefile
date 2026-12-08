@@ -376,6 +376,8 @@ ${OBJ_DIR}/build-builder-jail: ${OBJ_DIR}/patch-sources ${srcconf_src}
 	# poudriere clones src with `cpdup -o`, which never deletes: files removed
 	# upstream linger in the jail and get compiled against current headers.
 	# Prune them before the clone, or a stale .c fails the build much later.
+	# Also drop the directories they leave empty: some Makefiles glob for
+	# subdirectories (e.g. share/man/man4/man4.*) and descend into them.
 	@jail_mnt=$$(${sudo} poudriere -e ${SRC_DIR}/poudriere.etc jail -i -j BSDRPj 2>/dev/null \
 	    | awk '/^Jail mount:/ {print $$3}'); \
 	if [ -n "$${jail_mnt}" ] && [ -d "$${jail_mnt}/usr/src" ]; then \
@@ -386,6 +388,7 @@ ${OBJ_DIR}/build-builder-jail: ${OBJ_DIR}/patch-sources ${srcconf_src}
 			echo "Pruning $$(wc -l < ${OBJ_DIR}/.stale-src.list) files deleted upstream from the builder jail..."; \
 			(cd "$${jail_mnt}/usr/src" && ${sudo} xargs rm -f) < ${OBJ_DIR}/.stale-src.list; \
 		fi; \
+		${sudo} find "$${jail_mnt}/usr/src" -mindepth 1 -type d -empty -delete; \
 	fi
 	# Determine if jail exists: use update (u) if it exists, otherwise create (c)
 	# This allows the same target to handle both initial creation and updates
