@@ -2361,6 +2361,31 @@ lab_admin_vm1() {
 	assert 1 "config diff clean again" "$nmdm" \
 		"config diff quiet; echo rc=\$?" '^rc=0$'
 
+	# config diff verbose: shows the changes, but no password, password
+	# hash or key. Every secret here contains Regt3st. Short lines: the
+	# guest TTY truncates input past MAX_INPUT (255 bytes).
+	console_run "$nmdm" "sysrc regtest_v=1 >/dev/null; echo 'neighbor 192.0.2.1 password Regt3stPw' > /etc/regtest.secret" >/dev/null
+	console_run "$nmdm" "{ echo '-----BEGIN OPENSSH PRIVATE KEY-----'; echo Regt3stKey; } > /etc/regtest.pem" >/dev/null
+	console_run "$nmdm" "echo Regt3stPw | pw useradd regtestu -h 0" >/dev/null
+	console_run "$nmdm" "config diff verbose > /tmp/regtest.verbose 2>&1; echo rc=\$? >> /tmp/regtest.verbose" 60 >/dev/null
+	assert 1 "config diff verbose exits 1" "$nmdm" \
+		"cat /tmp/regtest.verbose" '^rc=1$'
+	assert 1 "config diff verbose shows an rc.conf change" "$nmdm" \
+		"cat /tmp/regtest.verbose" '^\+regtest_v="1"$'
+	assert 1 "config diff verbose masks a password value" "$nmdm" \
+		"cat /tmp/regtest.verbose" '^\+neighbor 192\.0\.2\.1 password <hidden>$'
+	assert 1 "config diff verbose masks a password hash" "$nmdm" \
+		"cat /tmp/regtest.verbose" '^\+regtestu:<hidden>:'
+	assert 1 "config diff verbose hides a key file" "$nmdm" \
+		"grep -A1 '^regtest\.pem\$' /tmp/regtest.verbose" '^  \(key material changed, content not shown\)$'
+	assert 1 "config diff verbose summarizes a binary file" "$nmdm" \
+		"grep -A1 '^spwd\.db\$' /tmp/regtest.verbose" '^  \(binary content changed\)$'
+	assert 1 "config diff verbose leaks no secret" "$nmdm" \
+		"grep -c -e Regt3st -e '[\$]6[\$]' /tmp/regtest.verbose" '^0$'
+	console_run "$nmdm" "pw userdel regtestu; rm /etc/regtest.secret /etc/regtest.pem; sysrc -x regtest_v; config save >/dev/null 2>&1" 60 >/dev/null
+	assert 1 "config diff clean after verbose test" "$nmdm" \
+		"config diff quiet; echo rc=\$?" '^rc=0$'
+
 	# A save refused because another instance holds the lock fails, and
 	# leaves that instance's lock in place
 	console_run "$nmdm" "mkdir $lock; config save > /tmp/regtest.lock 2>&1; echo rc=\$? >> /tmp/regtest.lock" 60 >/dev/null

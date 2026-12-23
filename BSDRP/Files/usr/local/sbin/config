@@ -38,6 +38,9 @@ lock="/var/run/config.bsdrp.lock"
 # Only the instance that created the lock is allowed to remove it
 lock_held=false
 
+# Scratch directory of "config diff verbose", removed by cleanup()
+DIFF_TMP=""
+
 # Checking if script is running inside a jail or not
 [ $(sysctl -n security.jail.jailed) -eq 0 ] && INSIDEJAIL=false || INSIDEJAIL=true
 
@@ -50,6 +53,9 @@ cleanup () {
 	rv=$?
 	if $lock_held && [ -d "$lock" ]; then
 		rm -rf "$lock"
+	fi
+	if [ -n "$DIFF_TMP" ]; then
+		rm -rf "$DIFF_TMP"
 	fi
 	exit $rv
 }
@@ -71,6 +77,11 @@ usage () {
 		echo "Option for diff:"
 		echo " - quiet : Return 1 if changes found, 0 otherwise"
 		echo " - factory : compare against default configuration"
+		echo " - verbose : also show the changes, as a unified diff"
+		echo "   Key files are not shown, and values after keywords such as"
+		echo "   password, secret, private-key, psk or community are hidden."
+		echo "   This masking is best effort: review before sharing the output."
+		echo " Options can be combined, e.g.: config diff factory verbose"
 		exit 0
 		;;
 	put)
@@ -90,7 +101,7 @@ usage () {
 
 	# value $0 is the name of the called script
 	echo "Usage: $0 option"
-	echo "	- diff [quiet|factory]	  : Show diff between current and saved config"
+	echo "	- diff [quiet|factory|verbose] : Show diff between current and saved config"
 	echo "	- save [name]  : Save current config, optional name to store the config"
 	echo "	- apply    : Apply current config"
 	echo "	- rollback [name]: Revert to previous config, optinal name of config to use"
@@ -341,6 +352,7 @@ apply_cfg () {
 # Display diff between current and saved configuration
 # Compares what save_cfg() would store: regular files, symlinks and new
 # directories, by content, mode and owner, and files deleted since the save
+# Options (any order): quiet, factory, verbose
 # Return 0 if no diff found
 # Return 1 if diff found
 diff () {
@@ -348,14 +360,29 @@ diff () {
 	# Then using a file in /tmp
 	DIFF_FOUND="/tmp/DIFF_FOUND"
 	[ -f "$DIFF_FOUND" ] && rm "$DIFF_FOUND"
-	[ -z "$SECOND_OPTION" ] && \
-		echo "Looking for differences between running and saved configuration files..."
-	if [ "$SECOND_OPTION" = "factory" ]; then
-		echo "Looking for differences between running and factory default configuration files..."
+	local quiet=false factory=false verbose=false opt
+	for opt in "$SECOND_OPTION" "$THIRD_OPTION"; do
+		case "$opt" in
+		"") ;;
+		quiet) quiet=true ;;
+		factory) factory=true ;;
+		verbose) verbose=true ;;
+		*) die "Unknown diff option: $opt (see 'config help diff')" ;;
+		esac
+	done
+	if $factory; then
+		$quiet || echo "Looking for differences between running and factory default configuration files..."
 		REFERENCE="/conf/base/etc"
 	else
+		$quiet || echo "Looking for differences between running and saved configuration files..."
 		REFERENCE="/cfg"
 		mount_cfg
+	fi
+	if $verbose && ! $quiet; then
+		# Removed by cleanup()
+		DIFF_TMP=$(mktemp -d -t config-diff) || die "ERROR: Can't create a temporary directory"
+	else
+		verbose=false
 	fi
 	(
 	# Return 0 if /etc/$2 differs from its copy under $1
@@ -366,10 +393,81 @@ diff () {
 		cmp -hs "/etc/$2" "$1/$2" || return 0
 		[ "$(stat -f "%p%g%u" "/etc/$2")" != "$(stat -f "%p%g%u" "$1/$2")" ]
 	}
+	# Return 0 if file $1, named $2 under /etc, holds key material
+	is_key () {
+		case "$2" in
+		*_key|*.key|*.keys) return 0 ;;
+		esac
+		[ -f "$1" ] && grep -qE -e '-----BEGIN .*KEY-----|OpenVPN Static key' "$1"
+	}
+	# Return 0 if file $1 is binary
+	is_binary () {
+		[ -f "$1" ] && [ -s "$1" ] && ! grep -qI '' "$1"
+	}
+	# Print file $1, named $2 under /etc, with what looks like a secret
+	# value replaced by <hidden>. Best effort: it can't know every format.
+	mask () {
+		[ -f "$1" ] || return 0
+		case "$2" in
+		master.passwd)
+			# Password hash, kept only when empty or a lone "*"
+			sed -E 's/^([^#:]+):([^:*][^:]*|\*[^:]+):/\1:<hidden>:/' "$1"
+			;;
+		*)
+			sed -E 's/((password|passwd|secret|private[-_]?key|preshared[-_]?key|psk|community|md5|key-string|auth-?key|[[:<:]]pass[[:>:]])[[:space:]=:]+)("[^"]*"|[^[:space:]"]+)/\1<hidden>/gI' "$1"
+			;;
+		esac
+	}
+	# Print mode, owner and group of $1, nothing if missing
+	meta () {
+		if [ -e "$1" ]; then
+			stat -f "%Sp %Su:%Sg" "$1"
+		fi
+	}
+	# Show how /etc/$2 changed from $1/$2 (either one can be missing)
+	show_detail () {
+		local old="$1/$2" new="/etc/$2" before after
+		if [ -h "$old" ] || [ -h "$new" ]; then
+			before=$(readlink "$old" 2>/dev/null || echo "(not a symlink)")
+			after=$(readlink "$new" 2>/dev/null || echo "(not a symlink)")
+			echo "  symlink: $before -> $after"
+			return 0
+		fi
+		if [ -d "$old" ] || [ -d "$new" ]; then
+			return 0
+		fi
+		if is_key "$old" "$2" || is_key "$new" "$2"; then
+			echo "  (key material changed, content not shown)"
+		elif is_binary "$old" || is_binary "$new"; then
+			echo "  (binary content changed)"
+		else
+			mask "$old" "$2" > "$DIFF_TMP/old"
+			mask "$new" "$2" > "$DIFF_TMP/new"
+			[ -e "$old" ] && before="$old" || before=/dev/null
+			[ -e "$new" ] && after="$new" || after=/dev/null
+			if command diff -u -L "$before" -L "$after" \
+			    "$DIFF_TMP/old" "$DIFF_TMP/new"; then
+				if [ -f "$old" ] && [ -f "$new" ] && ! cmp -s "$old" "$new"; then
+					echo "  (only hidden values changed)"
+				fi
+			fi
+		fi
+		before=$(meta "$old")
+		after=$(meta "$new")
+		if [ -n "$before" ] && [ -n "$after" ] && [ "$before" != "$after" ]; then
+			echo "  mode/owner: $before -> $after"
+		fi
+		return 0
+	}
+	# $1: file name under /etc, $2: reference directory it was compared to,
+	# $3: optional state shown after the name
 	report () {
 		echo "1" > "$DIFF_FOUND"
-		[ "$SECOND_OPTION" = "quiet" ] && exit 0
-		echo "$1"
+		$quiet && exit 0
+		echo "$1${3:+ ($3)}"
+		if $verbose; then
+			show_detail "$2" "$1"
+		fi
 	}
 	cd /etc
 	# Handle filenames with spaces by setting IFS to newline only
@@ -384,25 +482,25 @@ diff () {
 		IFS="$old_IFS"
 		if [ "$REFERENCE" = "/cfg" ] && ! [ -e "/cfg/$i" ] && ! [ -h "/cfg/$i" ]; then
 			# Never saved: compared with the default version
-			differs /conf/base/etc "$i" && report "$i"
+			differs /conf/base/etc "$i" && report "$i" /conf/base/etc
 		else
-			differs "$REFERENCE" "$i" && report "$i"
+			differs "$REFERENCE" "$i" && report "$i" "$REFERENCE"
 		fi
 	done
 	# Deleted since saved (or, against factory, default files removed)
 	cd "$REFERENCE"
 	for i in $(find * \( -type d -o -type f -o -type l \) 2>/dev/null); do
 		IFS="$old_IFS"
-		[ -e "/etc/$i" ] || [ -h "/etc/$i" ] || report "$i (deleted)"
+		[ -e "/etc/$i" ] || [ -h "/etc/$i" ] || report "$i" "$REFERENCE" deleted
 	done
 	IFS="$old_IFS"
 	)
-	[ ! "$SECOND_OPTION" = "factory" ] && umount_cfg
+	$factory || umount_cfg
 	if [ -f "$DIFF_FOUND" ]; then
 		rm "$DIFF_FOUND" || die "WARNING: Can't delete $DIFF_FOUND"
 		exit 1
 	else
-		[ ! "$SECOND_OPTION" = "quiet" ] && echo "None found."
+		$quiet || echo "None found."
 		rm -f "$DIFF_FOUND"
 		exit 0
 	fi
