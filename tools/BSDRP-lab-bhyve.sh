@@ -736,6 +736,9 @@ while getopts "aBc:dghD:ei:l:m:n:qr:t:su:vVw:A:S:" FLAG; do
 		CORES="$OPTARG"
 		;;
 	d)
+		# erase_all_vm only knows VMs with a disk in WRK_DIR: stop the others
+		# too, or destroying the tap they hold open blocks forever
+		stop_all_vm
 		erase_all_vm
 		destroy_all_if
 		exit 0

@@ -288,7 +288,7 @@ sudo tools/BSDRP-lab-bhyve.sh -d    # stop VMs, wipe ~/BSDRP-VMs, tear down brid
 sudo tools/BSDRP-lab-bhyve.sh -i BSDRP-<version>-full-amd64.img.xz -n 5 -r full
 ```
 
-`-d` destroys running VMs (`erase_all_vm` → `destroy_vm` → `bhyvectl
+`-d` destroys running VMs (`stop_all_vm` → `destroy_vm` → `bhyvectl
 --destroy`) before erasing the disks, so `-s` first is unnecessary. Use `-s`
 only to stop VMs while keeping their disks for a later resume.
 
