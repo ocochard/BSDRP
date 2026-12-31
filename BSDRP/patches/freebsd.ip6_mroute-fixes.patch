@@ -1,0 +1,905 @@
+ip6_mroute: Fix panics, locking, checksums and per-FIB state
+
+Running a PIM-SM daemon for IPv6 panics the kernel: when a PIM Register
+arrives, when the register interface is removed, and when a packet is
+forwarded after that. Forwarded copies could also leave with a wrong
+checksum, and stopping the router of one FIB stopped all of them.
+
+- da193449f824 ip6_mroute: Drop the lock before the sleeping parts of removing a mif
+- b4748aa5d5d1 ip6_mroute: Initialize register_mif in a new table
+- 85fba63e7009 ip6_mroute: Clear the protocol flags of the mbuf that is sent
+- 89d471fa2430 ip6_mroute: Compute delayed checksums before sending a copy
+- 84174e2e9199 ip6_mroute: Do not sleep with the lock held when adding a mif
+- 3a24f6678956 ip6_mroute: Allow only one register mif per table
+- b20887aa6a5c ip6_mroute: Empty the mif table under the lock when stopping
+- 0978f60fca65 ip6_mroute: Stay enabled while a FIB has a router
+- 0bfb847b8341 ip6_mroute: Make the PIM setting per FIB
+- 0c682855c676 ip6_mroute: Destroy the register interface without mrouter6
+- 785cfa623554 ip6_mroute: Restore the checksum offset of a looped-back packet
+- 11922cc782dd ip6_mroute: Check under the lock that the socket is still the router
+- 509c520de0d8 ip6_mroute: Find the table of a router socket by the socket
+- d4ea5ea8a8b8 ip6_mroute: Keep the tables in place when the number of FIBs grows
+- d86f53301157 ip6_mroute: Remove a deleted register mif from the cache entries
+
+The tests/ part of the pull request is left out.
+Source: https://ron-dev.freebsd.org/FreeBSD/src/pulls/142
+
+diff --git sys/netinet6/ip6_mroute.c sys/netinet6/ip6_mroute.c
+index d9a8bab03ec..fdf3d6d3a88 100644
+--- sys/netinet6/ip6_mroute.c
++++ sys/netinet6/ip6_mroute.c
+@@ -115,6 +115,7 @@
+ #include <netinet/in_var.h>
+ #include <netinet/icmp6.h>
+ #include <netinet/ip_encap.h>
++#include <netinet/udp.h>
+ 
+ #include <netinet/ip6.h>
+ #include <netinet/in_kdtrace.h>
+@@ -131,10 +132,11 @@ struct mf6ctable;
+ 
+ static int	ip6_mdq(struct mf6ctable *, struct mbuf *, struct ifnet *,
+ 		    struct mf6c *);
++static struct mbuf *copy_with_cksum(const struct mbuf *);
+ static void	phyint_send(struct ip6_hdr *, struct mif6 *, struct mbuf *);
+ static int	register_send(struct mf6ctable *, struct ip6_hdr *, mifi_t,
+ 		    struct mbuf *);
+-static int	set_pim6(int *);
++static int	set_pim6(struct mf6ctable *, struct socket *, int *);
+ static int	socket_send(struct socket *, struct mbuf *,
+ 		    struct sockaddr_in6 *);
+ 
+@@ -190,6 +192,7 @@ static struct mtx mfc6_mtx;
+ struct mf6ctable {
+ 	struct socket	*router;
+ 	int		router_ver;
++	int		pim;
+ 	struct mf6c	*mfchashtbl[MF6CTBLSIZ];
+ 	u_char		nexpire[MF6CTBLSIZ];
+ 	int		nummifs;
+@@ -208,20 +211,39 @@ struct mf6ctable {
+ 	mifi_t		register_mif;
+ };
+ 
+-VNET_DEFINE_STATIC(struct mf6ctable *, mfctables);
++VNET_DEFINE_STATIC(struct mf6ctable **, mfctables);
+ #define	V_mfctables		VNET(mfctables)
+ VNET_DEFINE_STATIC(uint32_t, nmfctables);
+ #define	V_nmfctables		VNET(nmfctables)
+ 
+ static eventhandler_tag ifdetach_tag, rtnumfibs_change_tag;
+ 
++/*
++ * A table stays in place until the vnet goes away, but
++ * ip6_mroute_rtnumfibs_change() replaces the array of tables under the
++ * mrouter6 and MFC6 locks and frees the old array after an epoch wait.
++ */
++static struct mf6ctable *
++fibmfctable(int fib)
++{
++	struct epoch_tracker et;
++	struct mf6ctable *mfct;
++
++	KASSERT(fib >= 0 && fib < V_nmfctables,
++	    ("%s: fib %d out of range", __func__, fib));
++	NET_EPOCH_ENTER(et);
++	mfct = V_mfctables[fib];
++	NET_EPOCH_EXIT(et);
++	return (mfct);
++}
++
+ static int
+ sysctl_mfctable(SYSCTL_HANDLER_ARGS)
+ {
+ 	int fibnum;
+ 
+ 	fibnum = curthread->td_proc->p_fibnum;
+-	return (SYSCTL_OUT(req, &V_mfctables[fibnum].mfchashtbl,
++	return (SYSCTL_OUT(req, fibmfctable(fibnum)->mfchashtbl,
+ 	    sizeof(struct mf6c *) * MF6CTBLSIZ));
+ }
+ SYSCTL_PROC(_net_inet6_ip6, OID_AUTO, mf6ctable,
+@@ -237,7 +259,7 @@ sysctl_mif6table(SYSCTL_HANDLER_ARGS)
+ 	struct mf6ctable *mfct;
+ 	int error;
+ 
+-	mfct = &V_mfctables[curthread->td_proc->p_fibnum];
++	mfct = fibmfctable(curthread->td_proc->p_fibnum);
+ 	out = malloc(sizeof(struct mif6_sctl) * MAXMIFS, M_TEMP,
+ 	    M_WAITOK | M_ZERO);
+ 	for (int i = 0; i < MAXMIFS; i++) {
+@@ -306,8 +328,6 @@ SYSCTL_STRUCT(_net_inet6_pim, PIM6CTL_STATS, stats, CTLFLAG_VNET | CTLFLAG_RW,
+     "PIM Statistics (struct pim6stat, netinet6/pim6_var.h)");
+ 
+ #define	PIM6STAT_INC(name)	V_pim6stat.name += 1
+-VNET_DEFINE_STATIC(int, pim6);
+-#define	V_pim6		VNET(pim6)
+ 
+ /*
+  * Hash function for a source, group entry
+@@ -351,11 +371,12 @@ static void collate(struct timeval *);
+ #endif /* UPCALL_TIMING */
+ 
+ static int ip6_mrouter_init(struct socket *, int, int);
+-static int add_m6fc(struct mf6ctable *, struct mf6cctl *);
+-static int add_m6if(struct mf6ctable *, int, struct mif6ctl *);
+-static int del_m6fc(struct mf6ctable *, struct mf6cctl *);
+-static int del_m6if(struct mf6ctable *, mifi_t);
+-static int del_m6if_locked(struct mf6ctable *, mifi_t);
++static int add_m6fc(struct mf6ctable *, struct socket *, struct mf6cctl *);
++static int add_m6if(struct mf6ctable *, struct socket *, struct mif6ctl *);
++static int del_m6fc(struct mf6ctable *, struct socket *, struct mf6cctl *);
++static int del_m6if(struct mf6ctable *, struct socket *, mifi_t);
++static int del_m6if_locked(struct mf6ctable *, mifi_t, struct ifnet **,
++    struct ifnet **);
+ static int get_mif6_cnt(struct mf6ctable *, struct sioc_mif_req6 *);
+ static int get_sg_cnt(struct mf6ctable *, struct sioc_sg_req6 *);
+ 
+@@ -388,12 +409,7 @@ mf6c_find(const struct mf6ctable *mfct, const struct in6_addr *origin,
+ static struct mf6ctable *
+ somfctable(struct socket *so)
+ {
+-	int fib;
+-
+-	fib = atomic_load_int(&so->so_fibnum);
+-	KASSERT(fib >= 0 && fib < V_nmfctables,
+-	    ("%s: so_fibnum %d out of range", __func__, fib));
+-	return (&V_mfctables[fib]);
++	return (fibmfctable(atomic_load_int(&so->so_fibnum)));
+ }
+ 
+ /*
+@@ -409,6 +425,10 @@ X_ip6_mrouter_set(struct socket *so, struct sockopt *sopt)
+ 	struct mf6cctl mfcc;
+ 	mifi_t mifi;
+ 
++	/*
++	 * MRT6_DONE or the MRT6_INIT of another socket may run once this check
++	 * is done, so each handler checks the router again under the lock.
++	 */
+ 	mfct = somfctable(so);
+ 	if (so != mfct->router && sopt->sopt_name != MRT6_INIT)
+ 		return (EPERM);
+@@ -431,32 +451,32 @@ X_ip6_mrouter_set(struct socket *so, struct sockopt *sopt)
+ 		error = sooptcopyin(sopt, &mifc, sizeof(mifc), sizeof(mifc));
+ 		if (error)
+ 			break;
+-		error = add_m6if(mfct, so->so_fibnum, &mifc);
++		error = add_m6if(mfct, so, &mifc);
+ 		break;
+ 	case MRT6_ADD_MFC:
+ 		error = sooptcopyin(sopt, &mfcc, sizeof(mfcc), sizeof(mfcc));
+ 		if (error)
+ 			break;
+-		error = add_m6fc(mfct, &mfcc);
++		error = add_m6fc(mfct, so, &mfcc);
+ 		break;
+ 	case MRT6_DEL_MFC:
+ 		error = sooptcopyin(sopt, &mfcc, sizeof(mfcc), sizeof(mfcc));
+ 		if (error)
+ 			break;
+-		error = del_m6fc(mfct, &mfcc);
++		error = del_m6fc(mfct, so, &mfcc);
+ 		break;
+ 	case MRT6_DEL_MIF:
+ 		error = sooptcopyin(sopt, &mifi, sizeof(mifi), sizeof(mifi));
+ 		if (error)
+ 			break;
+-		error = del_m6if(mfct, mifi);
++		error = del_m6if(mfct, so, mifi);
+ 		break;
+ 	case MRT6_PIM:
+ 		error = sooptcopyin(sopt, &optval, sizeof(optval),
+ 		    sizeof(optval));
+ 		if (error)
+ 			break;
+-		error = set_pim6(&optval);
++		error = set_pim6(mfct, so, &optval);
+ 		break;
+ 	default:
+ 		error = EOPNOTSUPP;
+@@ -481,7 +501,7 @@ X_ip6_mrouter_get(struct socket *so, struct sockopt *sopt)
+ 
+ 	switch (sopt->sopt_name) {
+ 		case MRT6_PIM:
+-			error = sooptcopyout(sopt, &V_pim6, sizeof(V_pim6));
++			error = sooptcopyout(sopt, &mfct->pim, sizeof(mfct->pim));
+ 			break;
+ 	}
+ 	return (error);
+@@ -500,7 +520,7 @@ X_mrt6_ioctl(u_long cmd, caddr_t data, int fibnum)
+ 	if (error)
+ 		return (error);
+ 
+-	mfct = &V_mfctables[fibnum];
++	mfct = fibmfctable(fibnum);
+ 	switch (cmd) {
+ 	case SIOCGETSGCNT_IN6:
+ 		error = get_sg_cnt(mfct, (struct sioc_sg_req6 *)data);
+@@ -574,13 +594,18 @@ get_mif6_cnt(struct mf6ctable *mfct, struct sioc_mif_req6 *req)
+ }
+ 
+ static int
+-set_pim6(int *i)
++set_pim6(struct mf6ctable *mfct, struct socket *so, int *i)
+ {
+ 	if ((*i != 1) && (*i != 0))
+ 		return (EINVAL);
+ 
+-	/* XXX-MJ */
+-	V_pim6 = *i;
++	MFC6_LOCK();
++	if (mfct->router != so) {
++		MFC6_UNLOCK();
++		return (EPERM);
++	}
++	mfct->pim = *i;
++	MFC6_UNLOCK();
+ 
+ 	return (0);
+ }
+@@ -605,6 +630,13 @@ ip6_mrouter_init(struct socket *so, int v, int cmd)
+ 		MROUTER6_UNLOCK();
+ 		return (EADDRINUSE);
+ 	}
++	/* A socket routes one FIB, see X_ip6_mrouter_done(). */
++	for (int i = 0; i < V_nmfctables; i++) {
++		if (V_mfctables[i]->router == so) {
++			MROUTER6_UNLOCK();
++			return (EADDRINUSE);
++		}
++	}
+ 
+ 	MFC6_LOCK();
+ 	V_ip6_mrouting_enabled = true;
+@@ -614,7 +646,7 @@ ip6_mrouter_init(struct socket *so, int v, int cmd)
+ 	bzero(&mfct->mfchashtbl, sizeof(mfct->mfchashtbl));
+ 	bzero(&mfct->nexpire, sizeof(mfct->nexpire));
+ 
+-	V_pim6 = 0;/* used for stubbing out/in pim stuff */
++	mfct->pim = 0;
+ 
+ 	callout_reset(&V_expire_upcalls_ch, EXPIRE_TIMEOUT, expire_upcalls_all,
+ 	    curvnet);
+@@ -634,35 +666,52 @@ static void
+ X_ip6_mrouter_done(struct socket *so)
+ {
+ 	struct mf6ctable *mfct;
++	struct ifnet **ifps, *regifp;
+ 	mifi_t mifi;
+ 	u_long i;
+ 	struct mf6c *rt;
+ 	struct rtdetq *rte;
++	int nifp;
++	bool enabled;
+ 
+-	mfct = somfctable(so);
++	/* SO_SETFIB may have moved the socket away from the FIB it routes. */
+ 	MROUTER6_LOCK();
+-
+-	if (mfct->router != so) {
++	mfct = NULL;
++	for (i = 0; i < V_nmfctables; i++) {
++		if (V_mfctables[i]->router == so) {
++			mfct = V_mfctables[i];
++			break;
++		}
++	}
++	if (mfct == NULL) {
+ 		MROUTER6_UNLOCK();
+ 		return;
+ 	}
+ 
++	ifps = malloc(MAXMIFS * sizeof(*ifps), M_TEMP, M_WAITOK);
++
+ 	/*
+-	 * For each phyint in use, disable promiscuous reception of all IPv6
+-	 * multicasts.
++	 * Empty the mif table under the MIF6 lock, as ip6_mrouter_ifdetach()
++	 * does. if_allmulti() may sleep, so call it after unlocking.
+ 	 */
++	MIF6_LOCK();
++	nifp = 0;
+ 	for (mifi = 0; mifi < mfct->nummifs; mifi++) {
+ 		struct mif6 *mif = &mfct->miftable[mifi];
+ 
+ 		if (mif->m6_ifp && !(mif->m6_flags & MIFF_REGISTER)) {
+-			if_allmulti(mif->m6_ifp, 0);
++			if_ref(mif->m6_ifp);
++			ifps[nifp++] = mif->m6_ifp;
+ 		}
+ 	}
++	regifp = mfct->register_if;
++	mfct->register_if = NULL;
++	mfct->register_mif = (mifi_t)-1;
+ 	MFC6_LOCK();
+ 	bzero(mfct->miftable, sizeof(mfct->miftable));
+ 	mfct->nummifs = 0;
+ 
+-	V_pim6 = 0; /* used to stub out/in pim specific code */
++	mfct->pim = 0;
+ 
+ 	/*
+ 	 * Free all multicast forwarding cache entries.
+@@ -686,22 +735,36 @@ X_ip6_mrouter_done(struct socket *so)
+ 	}
+ 	mfct->router = NULL;
+ 	mfct->router_ver = 0;
+-	V_ip6_mrouting_enabled = false;
++	/* Keep forwarding enabled while a router remains on another FIB. */
++	enabled = false;
++	for (i = 0; i < V_nmfctables; i++) {
++		if (V_mfctables[i]->router != NULL) {
++			enabled = true;
++			break;
++		}
++	}
++	V_ip6_mrouting_enabled = enabled;
+ 
+ 	bzero(mfct->mfchashtbl, sizeof(mfct->mfchashtbl));
+ 	MFC6_UNLOCK();
++	MIF6_UNLOCK();
++	/* if_detach() takes ifnet_detach_sx, which comes before mrouter6. */
++	MROUTER6_UNLOCK();
++
++	for (int j = 0; j < nifp; j++) {
++		if_allmulti(ifps[j], 0);
++		if_rele(ifps[j]);
++	}
++	free(ifps, M_TEMP);
+ 
+ 	/*
+ 	 * Reset register interface
+ 	 */
+-	if (mfct->register_mif != (mifi_t)-1 && mfct->register_if != NULL) {
+-		if_detach(mfct->register_if);
+-		if_free(mfct->register_if);
+-		mfct->register_mif = (mifi_t)-1;
+-		mfct->register_if = NULL;
++	if (regifp != NULL) {
++		if_detach(regifp);
++		if_free(regifp);
+ 	}
+ 
+-	MROUTER6_UNLOCK();
+ 	MRT6_DLOG(DEBUG_ANY, "finished");
+ }
+ 
+@@ -711,67 +774,90 @@ static struct sockaddr_in6 sin6 = { sizeof(sin6), AF_INET6 };
+  * Add a mif to the mif table
+  */
+ static int
+-add_m6if(struct mf6ctable *mfct, int fibnum, struct mif6ctl *mifcp)
++add_m6if(struct mf6ctable *mfct, struct socket *so, struct mif6ctl *mifcp)
+ {
+ 	struct epoch_tracker et;
+ 	struct mif6 *mifp;
+-	struct ifnet *ifp;
++	struct ifnet *ifp, *phyifp, *regifp;
+ 	int error;
+ 
++	if (mifcp->mif6c_mifi >= MAXMIFS)
++		return (EINVAL);
++
++	NET_EPOCH_ENTER(et);
++	phyifp = ifnet_byindex_ref(mifcp->mif6c_pifi);
++	NET_EPOCH_EXIT(et);
++	if (phyifp == NULL)
++		return (ENXIO);
++
++	/*
++	 * if_attach() and if_allmulti() may sleep: do them before taking the
++	 * lock, and undo them on error.
++	 */
++	regifp = NULL;
++	if (mifcp->mif6c_flags & MIFF_REGISTER) {
++		regifp = if_alloc(IFT_OTHER);
++		if_initname(regifp, "register_mif", 0);
++		regifp->if_flags |= IFF_LOOPBACK;
++		if_attach(regifp);
++	} else {
++		/* Make sure the interface supports multicast */
++		if ((phyifp->if_flags & IFF_MULTICAST) == 0)
++			error = EOPNOTSUPP;
++		else if (phyifp->if_fib != so->so_fibnum)
++			error = EADDRNOTAVAIL;
++		else
++			error = if_allmulti(phyifp, 1);
++		if (error) {
++			if_rele(phyifp);
++			return (error);
++		}
++	}
++
+ 	MIF6_LOCK();
+ 
+-	if (mifcp->mif6c_mifi >= MAXMIFS) {
+-		MIF6_UNLOCK();
+-		return (EINVAL);
++	if (mfct->router != so) {
++		error = EPERM;
++		goto out;
+ 	}
+ 	mifp = &mfct->miftable[mifcp->mif6c_mifi];
+ 	if (mifp->m6_ifp != NULL) {
+-		MIF6_UNLOCK();
+-		return (EADDRINUSE); /* XXX: is it appropriate? */
++		error = EADDRINUSE; /* XXX: is it appropriate? */
++		goto out;
+ 	}
+ 
++	/*
++	 * The interface may have been detached while unlocked. if_detach() sets
++	 * IFF_DYING before ifnet_departure_event, but only if_free() clears the
++	 * index.
++	 */
+ 	NET_EPOCH_ENTER(et);
+-	if ((ifp = ifnet_byindex(mifcp->mif6c_pifi)) == NULL) {
+-		NET_EPOCH_EXIT(et);
+-		MIF6_UNLOCK();
+-		return (ENXIO);
++	ifp = ifnet_byindex(mifcp->mif6c_pifi);
++	NET_EPOCH_EXIT(et);
++	if (ifp != phyifp || (phyifp->if_flags & IFF_DYING) != 0) {
++		error = ENXIO;
++		goto out;
+ 	}
+-	NET_EPOCH_EXIT(et);	/* XXXGL: unsafe ifp */
+ 
+ 	if (mifcp->mif6c_flags & MIFF_REGISTER) {
+-		if (mfct->register_mif == (mifi_t)-1) {
+-			ifp = if_alloc(IFT_OTHER);
+-
+-			if_initname(ifp, "register_mif", 0);
+-			ifp->if_flags |= IFF_LOOPBACK;
+-			if_attach(ifp);
+-			mfct->register_if = ifp;
+-			mfct->register_mif = mifcp->mif6c_mifi;
+-			/*
+-			 * it is impossible to guess the ifindex of the
+-			 * register interface.  So mif6c_pifi is automatically
+-			 * calculated.
+-			 */
+-			mifcp->mif6c_pifi = ifp->if_index;
+-		} else {
+-			ifp = mfct->register_if;
+-		}
+-	} else {
+-		/* Make sure the interface supports multicast */
+-		if ((ifp->if_flags & IFF_MULTICAST) == 0) {
+-			MIF6_UNLOCK();
+-			return (EOPNOTSUPP);
+-		}
+-		if (ifp->if_fib != fibnum) {
+-			MIF6_UNLOCK();
+-			return (EADDRNOTAVAIL);
+-		}
+-
+-		error = if_allmulti(ifp, 1);
+-		if (error) {
+-			MIF6_UNLOCK();
+-			return (error);
++		/*
++		 * A second register mif would share register_if, which deleting
++		 * either one frees.
++		 */
++		if (mfct->register_mif != (mifi_t)-1) {
++			error = EADDRINUSE;
++			goto out;
+ 		}
++		ifp = regifp;
++		regifp = NULL;
++		mfct->register_if = ifp;
++		mfct->register_mif = mifcp->mif6c_mifi;
++		/*
++		 * it is impossible to guess the ifindex of the
++		 * register interface.  So mif6c_pifi is automatically
++		 * calculated.
++		 */
++		mifcp->mif6c_pifi = ifp->if_index;
+ 	}
+ 
+ 	mifp->m6_flags     = mifcp->mif6c_flags;
+@@ -787,11 +873,20 @@ add_m6if(struct mf6ctable *mfct, int fibnum, struct mif6ctl *mifcp)
+ 	if (mfct->nummifs <= mifcp->mif6c_mifi)
+ 		mfct->nummifs = mifcp->mif6c_mifi + 1;
+ 
+-	MIF6_UNLOCK();
+ 	MRT6_DLOG(DEBUG_ANY, "mif #%d, phyint %s", mifcp->mif6c_mifi,
+ 	    if_name(ifp));
++	error = 0;
++out:
++	MIF6_UNLOCK();
++	if (error && !(mifcp->mif6c_flags & MIFF_REGISTER))
++		if_allmulti(phyifp, 0);
++	if (regifp != NULL) {
++		if_detach(regifp);
++		if_free(regifp);
++	}
++	if_rele(phyifp);
+ 
+-	return (0);
++	return (error);
+ }
+ 
+ static void
+@@ -810,13 +905,20 @@ expire_mf6c(struct mf6c *mfc)
+ 
+ /*
+  * Delete a mif from the mif table
++ *
++ * After dropping the MIF6 lock, the caller calls if_allmulti(, 0) and if_rele()
++ * on *ifp_multi_leave and destroys *ifp_free, when not NULL: both may sleep,
++ * and ip6_mrouter_ifdetach() takes the lock.
+  */
+ static int
+-del_m6if_locked(struct mf6ctable *mfct, mifi_t mifi)
++del_m6if_locked(struct mf6ctable *mfct, mifi_t mifi,
++    struct ifnet **ifp_multi_leave, struct ifnet **ifp_free)
+ {
+ 	struct mif6 *mifp;
+ 	mifi_t tmp;
+-	struct ifnet *ifp;
++
++	*ifp_multi_leave = NULL;
++	*ifp_free = NULL;
+ 
+ 	MIF6_LOCK_ASSERT();
+ 
+@@ -827,39 +929,39 @@ del_m6if_locked(struct mf6ctable *mfct, mifi_t mifi)
+ 		return (EINVAL);
+ 
+ 	if (!(mifp->m6_flags & MIFF_REGISTER)) {
+-		ifp = mifp->m6_ifp;
+-		if_allmulti(ifp, 0);
+-
+-		MFC6_LOCK();
+-		for (int i = 0; i < MF6CTBLSIZ; i++) {
+-			struct mf6c *mfc, **nmfc;
+-
+-			nmfc = &mfct->mfchashtbl[i];
+-			while ((mfc = *nmfc) != NULL) {
+-				if (mfc->mf6c_parent == mifi) {
+-					*nmfc = mfc->mf6c_next;
+-					if (mfc->mf6c_expire)
+-						mfct->nexpire[i]--;
+-					expire_mf6c(mfc);
+-				} else {
+-					/* Remove this mif from the ifset */
+-					if (IF_ISSET(mifi, &mfc->mf6c_ifset))
+-						IF_CLR(mifi, &mfc->mf6c_ifset);
+-					nmfc = &mfc->mf6c_next;
+-				}
+-			}
+-		}
+-		MFC6_UNLOCK();
++		*ifp_multi_leave = mifp->m6_ifp;
++		if_ref(*ifp_multi_leave);
+ 	} else {
+ 		if (mfct->register_mif != (mifi_t)-1 &&
+ 		    mfct->register_if != NULL) {
+-			if_detach(mfct->register_if);
+-			if_free(mfct->register_if);
++			*ifp_free = mfct->register_if;
+ 			mfct->register_mif = (mifi_t)-1;
+ 			mfct->register_if = NULL;
+ 		}
+ 	}
+ 
++	/* Forwarding uses the mifs of an entry without checking them. */
++	MFC6_LOCK();
++	for (int i = 0; i < MF6CTBLSIZ; i++) {
++		struct mf6c *mfc, **nmfc;
++
++		nmfc = &mfct->mfchashtbl[i];
++		while ((mfc = *nmfc) != NULL) {
++			if (mfc->mf6c_parent == mifi) {
++				*nmfc = mfc->mf6c_next;
++				if (mfc->mf6c_expire)
++					mfct->nexpire[i]--;
++				expire_mf6c(mfc);
++			} else {
++				/* Remove this mif from the ifset */
++				if (IF_ISSET(mifi, &mfc->mf6c_ifset))
++					IF_CLR(mifi, &mfc->mf6c_ifset);
++				nmfc = &mfc->mf6c_next;
++			}
++		}
++	}
++	MFC6_UNLOCK();
++
+ 	bzero(mifp, sizeof(*mifp));
+ 
+ 	/* Adjust nummifs down */
+@@ -873,14 +975,28 @@ del_m6if_locked(struct mf6ctable *mfct, mifi_t mifi)
+ }
+ 
+ static int
+-del_m6if(struct mf6ctable *mfct, mifi_t mifi)
++del_m6if(struct mf6ctable *mfct, struct socket *so, mifi_t mifi)
+ {
++	struct ifnet *ifp_free, *ifp_multi_leave;
+ 	int cc;
+ 
+ 	MIF6_LOCK();
+-	cc = del_m6if_locked(mfct, mifi);
++	if (mfct->router != so) {
++		MIF6_UNLOCK();
++		return (EPERM);
++	}
++	cc = del_m6if_locked(mfct, mifi, &ifp_multi_leave, &ifp_free);
+ 	MIF6_UNLOCK();
+ 
++	if (ifp_multi_leave != NULL) {
++		if_allmulti(ifp_multi_leave, 0);
++		if_rele(ifp_multi_leave);
++	}
++	if (ifp_free != NULL) {
++		if_detach(ifp_free);
++		if_free(ifp_free);
++	}
++
+ 	return (cc);
+ }
+ 
+@@ -888,7 +1004,7 @@ del_m6if(struct mf6ctable *mfct, mifi_t mifi)
+  * Add an mfc entry
+  */
+ static int
+-add_m6fc(struct mf6ctable *mfct, struct mf6cctl *mfccp)
++add_m6fc(struct mf6ctable *mfct, struct socket *so, struct mf6cctl *mfccp)
+ {
+ 	struct mf6c *rt;
+ 	u_long hash;
+@@ -897,6 +1013,10 @@ add_m6fc(struct mf6ctable *mfct, struct mf6cctl *mfccp)
+ 	char ip6bufo[INET6_ADDRSTRLEN], ip6bufg[INET6_ADDRSTRLEN];
+ 
+ 	MFC6_LOCK();
++	if (mfct->router != so) {
++		MFC6_UNLOCK();
++		return (EPERM);
++	}
+ 	rt = mf6c_find(mfct, &mfccp->mf6cc_origin.sin6_addr,
+ 	    &mfccp->mf6cc_mcastgrp.sin6_addr);
+ 	/* If an entry already exists, just update the fields */
+@@ -1056,7 +1176,7 @@ collate(struct timeval *t)
+  * Delete an mfc entry
+  */
+ static int
+-del_m6fc(struct mf6ctable *mfct, struct mf6cctl *mfccp)
++del_m6fc(struct mf6ctable *mfct, struct socket *so, struct mf6cctl *mfccp)
+ {
+ #ifdef MRT6DEBUG
+ 	char ip6bufo[INET6_ADDRSTRLEN], ip6bufg[INET6_ADDRSTRLEN];
+@@ -1076,6 +1196,10 @@ del_m6fc(struct mf6ctable *mfct, struct mf6cctl *mfccp)
+ 	    ip6_sprintf(ip6bufg, &mcastgrp.sin6_addr));
+ 
+ 	MFC6_LOCK();
++	if (mfct->router != so) {
++		MFC6_UNLOCK();
++		return (EPERM);
++	}
+ 
+ 	nptr = &mfct->mfchashtbl[hash];
+ 	while ((rt = *nptr) != NULL) {
+@@ -1189,7 +1313,7 @@ X_ip6_mforward(struct ip6_hdr *ip6, struct ifnet *ifp, struct mbuf *m)
+ 		return (0);
+ 	}
+ 
+-	mfct = &V_mfctables[M_GETFIB(m)];
++	mfct = V_mfctables[M_GETFIB(m)];
+ 	MFC6_LOCK();
+ 	if (__predict_false(mfct->router == NULL)) {
+ 		MFC6_UNLOCK();
+@@ -1444,7 +1568,7 @@ expire_upcalls_all(void *arg)
+ 	CURVNET_SET((struct vnet *)arg);
+ 
+ 	for (int i = 0; i < V_nmfctables; i++)
+-		expire_upcalls(&V_mfctables[i]);
++		expire_upcalls(V_mfctables[i]);
+ 
+ 	callout_reset(&V_expire_upcalls_ch, EXPIRE_TIMEOUT, expire_upcalls_all,
+ 	    curvnet);
+@@ -1491,7 +1615,7 @@ ip6_mdq(struct mf6ctable *mfct, struct mbuf *m, struct ifnet *ifp,
+ 		 * routing daemon.
+ 		 */
+ 		/* have to make sure this is a valid mif */
+-		if (mifp->m6_ifp && V_pim6 && (m->m_flags & M_LOOP) == 0) {
++		if (mifp->m6_ifp && mfct->pim && (m->m_flags & M_LOOP) == 0) {
+ 			/*
+ 			 * Check the M_LOOP flag to avoid an
+ 			 * unnecessary PIM assert.
+@@ -1626,6 +1750,32 @@ ip6_mdq(struct mf6ctable *mfct, struct mbuf *m, struct ifnet *ifp,
+ 	return (0);
+ }
+ 
++/*
++ * Return a copy of m with its delayed UDP checksum computed, or NULL. The data
++ * is copied since packets queued on other mifs may share it. csum_data is not
++ * the checksum offset in a packet looped back by ip6_mloopback().
++ */
++static struct mbuf *
++copy_with_cksum(const struct mbuf *m)
++{
++	struct mbuf *n;
++	int nxt, off;
++
++	off = ip6_lasthdr(m, 0, IPPROTO_IPV6, &nxt);
++	if (off < (int)sizeof(struct ip6_hdr) || off > m->m_pkthdr.len ||
++	    nxt != IPPROTO_UDP)
++		return (NULL);
++	n = m_dup(m, M_NOWAIT);
++	if (n == NULL)
++		return (NULL);
++	n->m_pkthdr.csum_data = offsetof(struct udphdr, uh_sum);
++	in6_delayed_cksum(n, n->m_pkthdr.len - off, off);
++	n->m_pkthdr.csum_flags &= ~(CSUM_DELAY_DATA_IPV6 |
++	    CSUM_DATA_VALID_IPV6 | CSUM_PSEUDO_HDR);
++
++	return (n);
++}
++
+ static void
+ phyint_send(struct ip6_hdr *ip6, struct mif6 *mifp, struct mbuf *m)
+ {
+@@ -1643,14 +1793,27 @@ phyint_send(struct ip6_hdr *ip6, struct mif6 *mifp, struct mbuf *m)
+ 	 * Make a new reference to the packet; make sure that
+ 	 * the IPv6 header is actually copied, not just referenced,
+ 	 * so that ip6_output() only scribbles on the copy.
++	 * Compute a delayed checksum the interface will not.
+ 	 */
+-	mb_copy = m_copym(m, 0, M_COPYALL, M_NOWAIT);
++	if (m->m_pkthdr.csum_flags & CSUM_DELAY_DATA_IPV6 & ~ifp->if_hwassist)
++		mb_copy = copy_with_cksum(m);
++	else
++		mb_copy = m_copym(m, 0, M_COPYALL, M_NOWAIT);
+ 	if (mb_copy &&
+ 	    (!M_WRITABLE(mb_copy) || mb_copy->m_len < sizeof(struct ip6_hdr)))
+ 		mb_copy = m_copyup(mb_copy, sizeof(struct ip6_hdr), 0);
+ 	if (mb_copy == NULL) {
+ 		return;
+ 	}
++	/*
++	 * The interface computes the checksum. ip6_mloopback() replaced its
++	 * offset and marked it valid in the copy it looped back.
++	 */
++	if (mb_copy->m_pkthdr.csum_flags & CSUM_UDP_IPV6) {
++		mb_copy->m_pkthdr.csum_data = offsetof(struct udphdr, uh_sum);
++		mb_copy->m_pkthdr.csum_flags &= ~(CSUM_DATA_VALID_IPV6 |
++		    CSUM_PSEUDO_HDR);
++	}
+ 	/* set MCAST flag to the outgoing packet */
+ 	mb_copy->m_flags |= M_MCAST;
+ 
+@@ -1704,7 +1867,7 @@ phyint_send(struct ip6_hdr *ip6, struct mif6 *mifp, struct mbuf *m)
+ 		 * We just call if_output instead of nd6_output here, since
+ 		 * we need no ND for a multicast forwarded packet...right?
+ 		 */
+-		m_clrprotoflags(m);	/* Avoid confusing lower layers. */
++		m_clrprotoflags(mb_copy);	/* Avoid confusing lower layers. */
+ 		error = (*ifp->if_output)(ifp, mb_copy,
+ 		    (struct sockaddr *)&dst6, NULL);
+ 		MRT6_DLOG(DEBUG_XMIT, "mif %u err %d",
+@@ -1735,7 +1898,7 @@ register_send(struct mf6ctable *mfct, struct ip6_hdr *ip6, mifi_t mifi,
+ #ifdef MRT6DEBUG
+ 	char ip6bufs[INET6_ADDRSTRLEN], ip6bufd[INET6_ADDRSTRLEN];
+ #endif
+-	struct mbuf *mm;
++	struct mbuf *mm, *mc;
+ 	int i, len = m->m_pkthdr.len;
+ 	static struct sockaddr_in6 sin6 = { sizeof(sin6), AF_INET6 };
+ 	struct mrt6msg *im6;
+@@ -1745,17 +1908,24 @@ register_send(struct mf6ctable *mfct, struct ip6_hdr *ip6, mifi_t mifi,
+ 	    ip6_sprintf(ip6bufd, &ip6->ip6_dst));
+ 	PIM6STAT_INC(pim6s_snd_registers);
+ 
++	/* The routing daemon needs a finished checksum. */
++	if (m->m_pkthdr.csum_flags & CSUM_DELAY_DATA_IPV6)
++		mc = copy_with_cksum(m);
++	else
++		mc = m_copym(m, 0, M_COPYALL, M_NOWAIT);
++	if (mc == NULL)
++		return (ENOBUFS);
++
+ 	/* Make a copy of the packet to send to the user level process. */
+ 	mm = m_gethdr(M_NOWAIT, MT_DATA);
+-	if (mm == NULL)
++	if (mm == NULL) {
++		m_freem(mc);
+ 		return (ENOBUFS);
++	}
+ 	mm->m_data += max_linkhdr;
+ 	mm->m_len = sizeof(struct ip6_hdr);
+ 
+-	if ((mm->m_next = m_copym(m, 0, M_COPYALL, M_NOWAIT)) == NULL) {
+-		m_freem(mm);
+-		return (ENOBUFS);
+-	}
++	mm->m_next = mc;
+ 	i = MHLEN - M_LEADINGSPACE(mm);
+ 	if (i > len)
+ 		i = len;
+@@ -1817,7 +1987,7 @@ pim6_input(struct mbuf *m, int off, int proto, void *arg __unused)
+ 	int pimlen;
+ 	int minlen;
+ 
+-	mfct = &V_mfctables[M_GETFIB(m)];
++	mfct = V_mfctables[M_GETFIB(m)];
+ 
+ 	PIM6STAT_INC(pim6s_rcv_total);
+ 
+@@ -2000,41 +2170,60 @@ ip6_mrouter_ifdetach(void *arg __unused, struct ifnet *ifp)
+ 	if (!V_ip6_mrouting_enabled)
+ 		return;
+ 	for (int i = 0; i < V_nmfctables; i++) {
+-		mfct = &V_mfctables[i];
++		int nleave = 0;
++
++		mfct = fibmfctable(i);
+ 
+ 		MIF6_LOCK();
+ restart:
+ 		for (mifi_t mifi = 0; mifi < mfct->nummifs; mifi++) {
++			struct ifnet *ifp_free, *ifp_multi_leave;
+ 			int error __diagused;
+ 
+ 			if (mfct->miftable[mifi].m6_ifp != ifp)
+ 				continue;
+-			error = del_m6if_locked(mfct, mifi);
++			/*
++			 * Both can only be ifp, which the caller detaches. A
++			 * register interface moved to another vnet is not
++			 * freed.
++			 */
++			error = del_m6if_locked(mfct, mifi, &ifp_multi_leave,
++			    &ifp_free);
+ 			KASSERT(error == 0,
+ 			    ("del_m6if_locked(%s) %d", ifp->if_xname, error));
++			if (ifp_multi_leave != NULL)
++				nleave++;
+ 			goto restart;
+ 		}
+ 		MIF6_UNLOCK();
++		while (nleave-- > 0) {
++			if_allmulti(ifp, 0);
++			if_rele(ifp);
++		}
+ 	}
+ }
+ 
+ static void
+ ip6_mroute_rtnumfibs_change(void *arg __unused, uint32_t ntables)
+ {
+-	struct mf6ctable *newmfctables, *oldmfctables;
++	struct mf6ctable **newmfctables, **oldmfctables;
+ 
+ 	KASSERT(ntables >= V_nmfctables,
+ 	    ("%s: ntables %u nmfctables %u", __func__, ntables, V_nmfctables));
+ 
+ 	newmfctables = mallocarray(ntables, sizeof(*newmfctables), M_MRTABLE6,
+ 	    M_WAITOK | M_ZERO);
++	for (int i = V_nmfctables; i < ntables; i++) {
++		newmfctables[i] = malloc(sizeof(**newmfctables), M_MRTABLE6,
++		    M_WAITOK | M_ZERO);
++		newmfctables[i]->register_mif = (mifi_t)-1;
++	}
+ 	oldmfctables = V_mfctables;
+ 
+ 	MROUTER6_LOCK();
+ 	MFC6_LOCK();
+ 	for (int i = 0; i < V_nmfctables; i++)
+-		memcpy(&newmfctables[i], &oldmfctables[i],
+-		    sizeof(*newmfctables));
++		newmfctables[i] = oldmfctables[i];
+ 	atomic_store_rel_ptr((uintptr_t *)&V_mfctables,
+ 	    (uintptr_t)newmfctables);
+ 	MFC6_UNLOCK();
+@@ -2060,6 +2249,8 @@ static void
+ vnet_mroute_uninit(const void *unused __unused)
+ {
+ 	callout_drain(&V_expire_upcalls_ch);
++	for (int i = 0; i < V_nmfctables; i++)
++		free(V_mfctables[i], M_MRTABLE6);
+ 	free(V_mfctables, M_MRTABLE6);
+ 	V_mfctables = NULL;
+ }
